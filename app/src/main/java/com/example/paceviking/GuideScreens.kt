@@ -359,15 +359,7 @@ private fun GuideCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth().clickable { onExercise(exercise.name) }
                 ) {
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text("${exercise.name}:", style = MaterialTheme.typography.titleLarge)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "progreso ›",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
+                    Text("${exercise.name}:", style = MaterialTheme.typography.titleLarge)
                     if (exercise.reps.isNotBlank()) {
                         Bullet(if (exercise.timed) "Aguantar ${exercise.reps}" else exercise.reps)
                     }
@@ -376,6 +368,14 @@ private fun GuideCard(
                     }
                     if (exercise.restUntilMinute) Bullet("Descanso hasta completar el minuto")
                     else if (exercise.restSeconds > 0) Bullet("Descanso ${exercise.restSeconds} segundos")
+                    // Under the bullets, not beside the name: there it either split
+                    // itself or squeezed the name onto two lines.
+                    Text(
+                        "Ver progreso ›",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 12.dp, top = 2.dp)
+                    )
                 }
             }
         }
