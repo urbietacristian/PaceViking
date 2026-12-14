@@ -243,7 +243,7 @@ class WorkoutEngine(context: Context) {
      * (easily hundreds of milliseconds); doing that on the main thread froze the
      * UI at every phase change, right when the new phase's clock appears.
      */
-    private fun alertPhaseChange() {
+    fun alertPhaseChange() {
         scope.launch(Dispatchers.Default) {
             // Three short pulses: 0ms delay, 100ms on, 100ms off, 100ms on, 100ms off, 100ms on
             val pattern = longArrayOf(0, 100, 100, 100, 100, 100)

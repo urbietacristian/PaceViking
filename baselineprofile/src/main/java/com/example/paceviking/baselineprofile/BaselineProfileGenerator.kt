@@ -37,7 +37,7 @@ class BaselineProfileGenerator {
 
         // The list arrives from Room, so the first frame is a spinner: wait for
         // the app bar, which is present either way, and let the query land.
-        device.wait(Until.hasObject(By.text("PaceViking - Sesiones")), 5_000)
+        device.wait(Until.hasObject(By.text("PaceViking")), 5_000)
         device.waitForIdle()
     }
 

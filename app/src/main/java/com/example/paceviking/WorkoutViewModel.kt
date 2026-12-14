@@ -4,11 +4,18 @@ import android.app.Application
 import android.content.Intent
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import android.os.SystemClock
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.paceviking.data.*
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -40,10 +47,108 @@ data class EditorState(
     val blocks: List<EditorBlock>
 )
 
+/** [key] is a transient identity for reordering; it is never persisted. */
+@Immutable
+data class EditorExercise(
+    val key: Long,
+    val name: String,
+    val reps: String,
+    val restSeconds: Int,
+    val restUntilMinute: Boolean = false,
+    val variants: List<ExerciseVariant> = emptyList(),
+    val timed: Boolean = false
+)
+
+@Immutable
+data class GuideEditorState(
+    val guide: KettlebellGuide,
+    val title: String,
+    val rounds: Int,
+    val exercises: List<EditorExercise>,
+    val notes: String = ""
+)
+
+/** The two halves of the home screen, equal in rank: treadmill sessions and strength guides ("Rutinas"). */
+enum class MainTab(val label: String) { TREADMILL("Cinta"), GUIDES("Rutinas") }
+
+/** An EMOM set owns the minute it starts in. */
+const val EMOM_SECONDS = 60
+
+// Equipment a guide run starts with until one has been recorded; after that the
+// last logged set's equipment is the default.
+val DEFAULT_EQUIPMENT = Equipment(GEAR_KETTLEBELL, 2, 6.0, 6.0)
+
+/** One set the guide asks for: [round] is 1-based, [restSeconds] is the rest that follows it. */
+@Immutable
+data class GuideStep(
+    val exerciseName: String,
+    val target: String,
+    val round: Int,
+    val totalRounds: Int,
+    val exerciseIndex: Int,
+    val exerciseCount: Int,
+    val restSeconds: Int,
+    val restUntilMinute: Boolean = false,
+    val variants: List<ExerciseVariant> = emptyList(),
+    // A hold: done against a stopwatch, logged in seconds.
+    val timed: Boolean = false
+)
+
+/** Last number in a prescription ("8-12 reps" -> 12, "20-30 s" -> 30); 0 when there is none. */
+fun targetNumber(target: String): Int =
+    Regex("\\d+").findAll(target).lastOrNull()?.value?.toIntOrNull() ?: 0
+
+/**
+ * What an exercise got the last time it was done ([startedAt] is that run's
+ * start, epoch millis), to show beside the set and seed its counter.
+ */
+@Immutable
+data class PreviousExercise(val startedAt: Long, val sets: List<GuideSet>) {
+    /** The set of the same round if that run reached it, else its last one. */
+    fun forRound(round: Int): GuideSet? = sets.firstOrNull { it.round == round } ?: sets.lastOrNull()
+}
+
+/**
+ * A guide being performed. [index] is the current set; while [resting] the rest
+ * *after* that set is counting down and the next set is index + 1. [done] is
+ * what has been confirmed so far (the same rows that went to the database).
+ */
+@Immutable
+data class GuideRunState(
+    val guideId: Long,
+    val title: String,
+    val steps: List<GuideStep>,
+    val index: Int,
+    val resting: Boolean,
+    val done: List<GuideSet>,
+    val finished: Boolean,
+    // elapsedRealtime at which the current set appeared; drives its stopwatch
+    // and, at HECHO, the set's measured duration.
+    val setStartedAt: Long,
+    // Equipment is asked for before the first set ([setup]); it is copied into the
+    // run row when that row is created.
+    val setup: Boolean = false,
+    // The equipment in hand for the current set (the next one while [resting]).
+    // Each logged set keeps its own.
+    val equipment: Equipment = DEFAULT_EQUIPMENT,
+    // What was last held of each kind of gear (key: lowercase name, never "none"), so a
+    // variant that uses one after a bodyweight set puts the same one back in hand.
+    val lastByGear: Map<String, Equipment> = mapOf(GEAR_KETTLEBELL.lowercase() to DEFAULT_EQUIPMENT),
+    // Which of the step's variants is selected (0 when it has none).
+    val variantIdx: Int = 0,
+    // Last time each exercise was done, keyed by [exerciseKey]; loaded once per run.
+    val previous: Map<String, PreviousExercise> = emptyMap(),
+    // Hold stopwatch of the current (timed) set: elapsedRealtime it started at while
+    // running, and the seconds it stopped at. Both are cleared when the set changes.
+    val holdStartedAt: Long? = null,
+    val holdResult: Int? = null
+)
+
 class WorkoutViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db = WorkoutDatabase.getDatabase(application)
     private val dao = db.workoutDao()
+    private val guideDao = db.guideDao()
     private val engine = (application as PaceVikingApplication).workoutEngine
 
     // Sessions from Database. Null until the first database emission so the UI
@@ -51,6 +156,51 @@ class WorkoutViewModel(application: Application) : AndroidViewModel(application)
     val sessions: StateFlow<List<WorkoutSession>?> = dao.getAllSessions()
         .map<List<WorkoutSession>, List<WorkoutSession>?> { it }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    // Kettlebell guides. Which guide screen shows is plain state here, like the
+    // session editor: editor > viewer > list, and none of them while a workout
+    // is on screen. Null guides = first emission still pending.
+    val guides: StateFlow<List<KettlebellGuide>?> = guideDao.getAllGuides()
+        .map<List<KettlebellGuide>, List<KettlebellGuide>?> { it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    // Which half of the home screen is up. Kept here, not in the composable, so
+    // coming back from a guide, a run or a workout lands on the tab it left.
+    private val _mainTab = mutableStateOf(MainTab.TREADMILL)
+    val mainTab: State<MainTab> = _mainTab
+    private val _viewingGuideId = mutableStateOf<Long?>(null)
+    val viewingGuideId: State<Long?> = _viewingGuideId
+    private val _guideEditor = mutableStateOf<GuideEditorState?>(null)
+    val guideEditor: State<GuideEditorState?> = _guideEditor
+
+    fun observeGuide(id: Long): Flow<GuideWithExercises?> = guideDao.observeGuide(id)
+
+    fun observeGuideRuns(guideId: Long): Flow<List<RunWithSets>> = guideDao.observeRecentRuns(guideId)
+
+    // Guide run. The rest countdown is its own State so that only the clock
+    // composable reads it; the rest of the screen sits on _guideRun.
+    private val _guideRun = mutableStateOf<GuideRunState?>(null)
+    val guideRun: State<GuideRunState?> = _guideRun
+    private val _restSecondsLeft = mutableIntStateOf(0)
+    val restSecondsLeft: androidx.compose.runtime.IntState = _restSecondsLeft
+    private var restJob: Job? = null
+    private var restDeadline = 0L
+    private var restStartedAt = 0L
+    private var runId: Long? = null
+    private var runStartedAt = 0L
+    private val logMutex = Mutex()
+    private var holdJob: Job? = null
+
+    // Progress of one exercise across every run and guide, opened from the viewer.
+    private val _viewingExercise = mutableStateOf<String?>(null)
+    val viewingExercise: State<String?> = _viewingExercise
+
+    fun openExerciseProgress(name: String) { _viewingExercise.value = name.trim() }
+
+    fun closeExerciseProgress() { _viewingExercise.value = null }
+
+    fun observeExerciseHistory(name: String): Flow<List<ExerciseHistorySet>> =
+        guideDao.observeExerciseHistory(name)
 
     // Workout state is owned by the process-level WorkoutEngine; re-exposed for the UI.
     val workoutStatus: StateFlow<WorkoutStatus> = engine.status
@@ -383,6 +533,467 @@ class WorkoutViewModel(application: Application) : AndroidViewModel(application)
 
     fun cancelEditor() {
         _editorState.value = null
+    }
+
+    // Guides
+
+    fun selectMainTab(tab: MainTab) { _mainTab.value = tab }
+
+    fun openGuide(id: Long) { _viewingGuideId.value = id }
+
+    fun closeGuide() { _viewingGuideId.value = null }
+
+    fun openGuideEditor(id: Long) {
+        viewModelScope.launch {
+            val entry = guideDao.getGuide(id) ?: return@launch
+            _guideEditor.value = GuideEditorState(
+                guide = entry.guide,
+                title = entry.guide.title,
+                rounds = entry.guide.rounds,
+                exercises = entry.exercises.sortedBy { it.orderIndex }.map {
+                    EditorExercise(
+                        nextBlockKey(), it.name, it.reps, it.restSeconds, it.restUntilMinute,
+                        parseVariants(it.variants), it.timed
+                    )
+                },
+                notes = entry.guide.notes
+            )
+        }
+    }
+
+    fun openGuideEditorForNew() {
+        _guideEditor.value = GuideEditorState(
+            guide = KettlebellGuide(title = ""),
+            title = "",
+            rounds = 3,
+            exercises = listOf(EditorExercise(nextBlockKey(), "", "", 60))
+        )
+    }
+
+    private fun updateGuideEditor(transform: (GuideEditorState) -> GuideEditorState) {
+        _guideEditor.value = _guideEditor.value?.let(transform)
+    }
+
+    fun updateGuideTitle(title: String) = updateGuideEditor { it.copy(title = title) }
+
+    fun updateGuideNotes(notes: String) = updateGuideEditor { it.copy(notes = notes) }
+
+    fun updateGuideRounds(rounds: Int) = updateGuideEditor { it.copy(rounds = rounds.coerceIn(1, 99)) }
+
+    fun addGuideExercise() = updateGuideEditor {
+        it.copy(exercises = it.exercises + EditorExercise(nextBlockKey(), "", "", 60))
+    }
+
+    fun updateGuideExercise(index: Int, exercise: EditorExercise) = updateGuideEditor { editor ->
+        editor.copy(exercises = editor.exercises.mapIndexed { i, e -> if (i == index) exercise else e })
+    }
+
+    fun removeGuideExercise(index: Int) = updateGuideEditor { editor ->
+        editor.copy(exercises = editor.exercises.filterIndexed { i, _ -> i != index })
+    }
+
+    fun moveGuideExercise(fromIndex: Int, toIndex: Int) = updateGuideEditor { editor ->
+        if (fromIndex !in editor.exercises.indices || toIndex !in editor.exercises.indices) editor
+        else editor.copy(exercises = editor.exercises.toMutableList().apply { add(toIndex, removeAt(fromIndex)) })
+    }
+
+    fun saveGuideEditor() {
+        val editor = _guideEditor.value ?: return
+        if (editor.exercises.isEmpty()) {
+            _userMessage.value = "Añade al menos un ejercicio."
+            return
+        }
+        if (editor.exercises.any { it.name.isBlank() }) {
+            _userMessage.value = "Cada ejercicio necesita un nombre."
+            return
+        }
+        persistGuide(
+            editor.guide.copy(
+                title = editor.title.trim().ifEmpty { "Nueva guía" },
+                rounds = editor.rounds,
+                notes = editor.notes.trim()
+            ),
+            editor.exercises
+        )
+        _guideEditor.value = null
+    }
+
+    fun cancelGuideEditor() {
+        _guideEditor.value = null
+    }
+
+    private fun persistGuide(guide: KettlebellGuide, exercises: List<EditorExercise>) {
+        viewModelScope.launch {
+            val toSave =
+                if (guide.id == 0L) guide.copy(orderIndex = guideDao.maxGuideOrderIndex() + 1) else guide
+            guideDao.saveGuide(
+                toSave,
+                exercises.mapIndexed { index, e ->
+                    GuideExercise(
+                        guideId = toSave.id,
+                        name = e.name.trim(),
+                        reps = e.reps.trim(),
+                        restSeconds = e.restSeconds,
+                        orderIndex = index,
+                        restUntilMinute = e.restUntilMinute,
+                        variants = encodeVariants(e.variants),
+                        timed = e.timed
+                    )
+                }
+            )
+        }
+    }
+
+    fun deleteGuide(guide: KettlebellGuide) {
+        _viewingGuideId.value = null
+        viewModelScope.launch { guideDao.deleteGuideWithHistory(guide) }
+    }
+
+    // Guide run
+
+    fun startGuideRun(guideId: Long) {
+        viewModelScope.launch {
+            val entry = guideDao.getGuide(guideId) ?: return@launch
+            val exercises = entry.exercises.sortedBy { it.orderIndex }
+            if (exercises.isEmpty()) {
+                _userMessage.value = "La guía no tiene ejercicios."
+                return@launch
+            }
+            val rounds = entry.guide.rounds
+            val steps = (1..rounds).flatMap { round ->
+                exercises.mapIndexed { i, e ->
+                    GuideStep(
+                        e.name, e.reps, round, rounds, i, exercises.size, e.restSeconds, e.restUntilMinute,
+                        parseVariants(e.variants), e.timed
+                    )
+                }
+            }
+            restJob?.cancel()
+            holdJob?.cancel()
+            runId = null
+            // What each exercise got last time: shown beside the set, the bar to beat.
+            val previous = exercises.map { it.name }.distinctBy(::exerciseKey).mapNotNull { name ->
+                val lastRun = guideDao.lastRunWithExercise(name, guideId) ?: return@mapNotNull null
+                val run = guideDao.getRun(lastRun) ?: return@mapNotNull null
+                val sets = guideDao.setsOfExerciseInRun(lastRun, name)
+                if (sets.isEmpty()) null else exerciseKey(name) to PreviousExercise(run.startedAt, sets)
+            }.toMap()
+            // Start from what the guide's last set was done with — bells or none:
+            // the same equipment is the usual case, so the setup is normally one tap.
+            val last = guideDao.lastSetOfGuide(guideId)
+            // The gear each variant uses, plus the one last held: all remember their weights.
+            val gears = (steps.flatMap { s -> s.variants.map { it.gear } } + listOfNotNull(last?.gear) + GEAR_KETTLEBELL)
+                .filter { it.isNotBlank() }.distinctBy { it.trim().lowercase() }
+            val lastByGear = gears.associate { g ->
+                g.trim().lowercase() to
+                    (guideDao.lastSetWithGear(guideId, g)?.equipment()
+                        ?: if (g.equals(GEAR_KETTLEBELL, true)) DEFAULT_EQUIPMENT else Equipment(g.trim(), 1))
+            }
+            _guideRun.value = GuideRunState(
+                guideId, entry.guide.title, steps, 0, false, emptyList(), false,
+                setStartedAt = SystemClock.elapsedRealtime(),
+                setup = true,
+                equipment = last?.equipment() ?: DEFAULT_EQUIPMENT,
+                lastByGear = lastByGear,
+                previous = previous
+            )
+        }
+    }
+
+    /**
+     * The equipment in hand from the current set on (the next one while resting):
+     * before the run, or mid-run from the set screen or the rest. A count of 0 is
+     * "no equipment". Sets already logged keep what they were logged with.
+     */
+    fun updateGuideRunEquipment(equipment: Equipment) {
+        val run = _guideRun.value ?: return
+        if (run.finished) return
+        val e = equipment.normalized()
+        _guideRun.value = run.copy(
+            equipment = e,
+            lastByGear = if (e.none) run.lastByGear else run.lastByGear + (e.gear.trim().lowercase() to e)
+        )
+    }
+
+    /** Picks which variant of the step is being done; the variant decides bells or none. */
+    fun selectGuideVariant(index: Int) {
+        val run = _guideRun.value ?: return
+        if (run.finished) return
+        val target = if (run.resting) run.index + 1 else run.index
+        val variants = run.steps.getOrNull(target)?.variants ?: return
+        val variant = variants.getOrNull(index) ?: return
+        _guideRun.value = run.copy(variantIdx = index).withVariantEquipment(variant)
+    }
+
+    /**
+     * Equipment follows the variant: none for one done bare, otherwise its own gear —
+     * kept if already in hand, else what was last held of it, else a single piece.
+     */
+    private fun GuideRunState.withVariantEquipment(variant: ExerciseVariant): GuideRunState = when {
+        variant.gear.isBlank() -> copy(equipment = Equipment.NONE)
+        !equipment.none && equipment.sameGear(variant.gear) -> this
+        else -> copy(
+            equipment = lastByGear[variant.gear.trim().lowercase()] ?: Equipment(variant.gear.trim(), 1)
+        )
+    }
+
+    private fun GuideRunState.matches(variant: ExerciseVariant): Boolean =
+        if (variant.gear.isBlank()) equipment.none else !equipment.none && equipment.sameGear(variant.gear)
+
+    /**
+     * Gets the equipment and variant ready for step [target]. With variants it picks
+     * the one done last time in this run, else the first that matches what is in
+     * hand, else the first — and the variant then decides the equipment. Without
+     * variants nothing changes: the equipment stays as it was.
+     */
+    private fun GuideRunState.prepareFor(target: Int, done: List<GuideSet>): GuideRunState {
+        val step = steps.getOrNull(target) ?: return this
+        if (step.variants.isEmpty()) return copy(variantIdx = 0)
+        val remembered = done.lastOrNull { it.exerciseName == step.exerciseName }?.variant
+            ?.let { name -> step.variants.indexOfFirst { it.name == name } }
+            ?.takeIf { it >= 0 }
+        val idx = remembered
+            ?: step.variants.indexOfFirst { matches(it) }.takeIf { it >= 0 }
+            ?: 0
+        return copy(variantIdx = idx).withVariantEquipment(step.variants[idx])
+    }
+
+    /** Leaves the equipment step: the run, and its clock, start now. */
+    fun beginGuideRun() {
+        val run = _guideRun.value ?: return
+        if (!run.setup) return
+        runStartedAt = System.currentTimeMillis()
+        _guideRun.value = run.copy(setup = false, setStartedAt = SystemClock.elapsedRealtime())
+            .prepareFor(0, emptyList())
+    }
+
+    /** Removes a saved run and its sets from the history. */
+    fun deleteRun(runId: Long) {
+        viewModelScope.launch { guideDao.deleteRun(runId) }
+    }
+
+    /** Corrects the equipment of every set of a saved run (history). */
+    fun updateRunEquipment(runId: Long, equipment: Equipment) {
+        viewModelScope.launch { guideDao.setRunEquipment(runId, equipment.normalized()) }
+    }
+
+    /** Corrects one saved set (history). */
+    fun updateSetEquipment(runId: Long, orderIndex: Int, equipment: Equipment) {
+        viewModelScope.launch { guideDao.setSetEquipment(runId, orderIndex, equipment.normalized()) }
+    }
+
+    /** Summary screen: one set of the run just finished, or all of them. [orderIndex] null = all. */
+    fun updateFinishedRunEquipment(orderIndex: Int?, equipment: Equipment) {
+        val run = _guideRun.value ?: return
+        val e = equipment.normalized()
+        _guideRun.value = run.copy(
+            done = run.done.map {
+                if (orderIndex == null || it.orderIndex == orderIndex)
+                    it.copy(gear = e.gear, bellCount = e.count, weight1Kg = e.w1, weight2Kg = e.w2)
+                else it
+            }
+        )
+        viewModelScope.launch {
+            logMutex.withLock {
+                val id = runId ?: return@withLock
+                if (orderIndex == null) guideDao.setRunEquipment(id, e)
+                else guideDao.setSetEquipment(id, orderIndex, e)
+            }
+        }
+    }
+
+    /**
+     * Logs the current set and moves on: into the rest that follows it, straight
+     * to the next set when there is no rest, or to the summary after the last
+     * one (which has no rest — nothing comes after it).
+     */
+    fun confirmGuideSet(repsDone: Int) {
+        val current = _guideRun.value ?: return
+        if (current.resting || current.finished || current.setup) return
+        holdJob?.cancel()
+        val now = SystemClock.elapsedRealtime()
+        // HECHO while the hold is still running stops it there.
+        val held = current.holdStartedAt?.let { secondsBetween(it, now) }
+        val run = current.copy(holdStartedAt = null, holdResult = null)
+        val step = run.steps[run.index]
+        val isLast = run.index == run.steps.lastIndex
+        val workSeconds = secondsBetween(run.setStartedAt, now)
+        // EMOM: the rest is what the minute has left, so a slow set rests less
+        // and one that overran the minute doesn't rest at all.
+        val restPlanned =
+            if (step.restUntilMinute) (EMOM_SECONDS - workSeconds).coerceAtLeast(0) else step.restSeconds
+        val hasRest = !isLast && restPlanned > 0
+        val set = GuideSet(
+            runId = 0,
+            exerciseName = step.exerciseName,
+            round = step.round,
+            target = step.target,
+            repsDone = (held ?: repsDone).coerceAtLeast(0),
+            timed = step.timed,
+            orderIndex = run.done.size,
+            workSeconds = workSeconds,
+            restPlannedSeconds = if (hasRest) restPlanned else 0,
+            gear = run.equipment.gear,
+            bellCount = run.equipment.count,
+            weight1Kg = run.equipment.w1,
+            weight2Kg = run.equipment.w2,
+            variant =step.variants.getOrNull(run.variantIdx)?.name.orEmpty()
+        )
+        persistGuideSet(run, set, isLast)
+        val done = run.done + set
+        when {
+            isLast -> {
+                _guideRun.value = run.copy(done = done, finished = true)
+                engine.alertPhaseChange()
+            }
+            hasRest -> {
+                // While resting, variant and equipment already belong to the next set.
+                _guideRun.value = run.copy(done = done, resting = true).prepareFor(run.index + 1, done)
+                // The minute's own end is the deadline, not "now + what's left":
+                // both agree to the second, but only this one can't drift.
+                startRest(
+                    restPlanned,
+                    if (step.restUntilMinute) run.setStartedAt + EMOM_SECONDS * 1000L else now + restPlanned * 1000L
+                )
+            }
+            else -> _guideRun.value =
+                run.copy(done = done, index = run.index + 1, setStartedAt = now).prepareFor(run.index + 1, done)
+        }
+    }
+
+    /** Starts (or restarts) the stopwatch of a timed set; it beeps once the goal is reached. */
+    fun startHold() {
+        val run = _guideRun.value ?: return
+        if (run.resting || run.finished || run.setup) return
+        val step = run.steps[run.index]
+        if (!step.timed) return
+        val startedAt = SystemClock.elapsedRealtime()
+        _guideRun.value = run.copy(holdStartedAt = startedAt, holdResult = null)
+        holdJob?.cancel()
+        val goal = targetNumber(step.target)
+        if (goal > 0) {
+            holdJob = viewModelScope.launch {
+                delay(startedAt + goal * 1000L - SystemClock.elapsedRealtime())
+                engine.alertPhaseChange()
+            }
+        }
+    }
+
+    /** Stops the hold; the seconds become the set's value, still adjustable before HECHO. */
+    fun stopHold() {
+        val run = _guideRun.value ?: return
+        val startedAt = run.holdStartedAt ?: return
+        holdJob?.cancel()
+        _guideRun.value = run.copy(
+            holdStartedAt = null,
+            holdResult = secondsBetween(startedAt, SystemClock.elapsedRealtime())
+        )
+    }
+
+    private fun secondsBetween(startMs: Long, endMs: Long): Int =
+        ((endMs - startMs + 500) / 1000).toInt().coerceAtLeast(0)
+
+    // The run row is created with the first confirmed set, so a guide opened
+    // and abandoned leaves no empty entry in the history.
+    private fun persistGuideSet(run: GuideRunState, set: GuideSet, finish: Boolean) {
+        viewModelScope.launch {
+            logMutex.withLock {
+                val id = runId ?: guideDao.insertRun(
+                    GuideRun(
+                        guideId = run.guideId,
+                        guideTitle = run.title,
+                        startedAt = runStartedAt,
+                        gear = run.equipment.gear,
+                        bellCount = run.equipment.count,
+                        weight1Kg = run.equipment.w1,
+                        weight2Kg = run.equipment.w2
+                    )
+                ).also { runId = it }
+                guideDao.insertSet(set.copy(runId = id))
+                if (finish) guideDao.finishRun(id, System.currentTimeMillis())
+            }
+        }
+    }
+
+    // Queued behind the set's own insert by the mutex, so the row exists.
+    private fun persistRestResult(orderIndex: Int, taken: Int, skipped: Boolean) {
+        viewModelScope.launch {
+            logMutex.withLock {
+                val id = runId ?: return@withLock
+                guideDao.setRestResult(id, orderIndex, taken, skipped)
+            }
+        }
+    }
+
+    private fun startRest(seconds: Int, deadline: Long) {
+        restStartedAt = SystemClock.elapsedRealtime()
+        restDeadline = deadline
+        _restSecondsLeft.intValue = seconds
+        restJob?.cancel()
+        restJob = viewModelScope.launch {
+            // Remaining time comes from the deadline, never from counting ticks.
+            while (true) {
+                val left = restDeadline - SystemClock.elapsedRealtime()
+                if (left <= 0) break
+                _restSecondsLeft.intValue = ((left + 999) / 1000).toInt()
+                delay(minOf(left, 200L))
+            }
+            engine.alertPhaseChange()
+            endRest(skipped = false)
+        }
+    }
+
+    /**
+     * Closes the rest in progress: records how long it really lasted on the set
+     * it followed, then moves to the next set. [advance] is false when the run
+     * is being abandoned mid-rest — the time is still worth keeping.
+     */
+    private fun endRest(skipped: Boolean, advance: Boolean = true) {
+        val run = _guideRun.value ?: return
+        if (!run.resting) return
+        // A rest that ran out ended at its deadline, even if the tick that noticed
+        // came late (screen off, CPU asleep): the next set — and an EMOM's minute —
+        // starts there, and the rest is not credited with the delay.
+        val now = if (skipped) SystemClock.elapsedRealtime() else restDeadline
+        val taken = secondsBetween(restStartedAt, now)
+        val last = run.done.lastIndex
+        val done = run.done.mapIndexed { i, s ->
+            if (i == last) s.copy(restTakenSeconds = taken, restSkipped = skipped) else s
+        }
+        persistRestResult(run.done[last].orderIndex, taken, skipped)
+        _guideRun.value =
+            if (advance) run.copy(resting = false, index = run.index + 1, done = done, setStartedAt = now)
+            else run.copy(done = done)
+    }
+
+    fun skipGuideRest() {
+        restJob?.cancel()
+        endRest(skipped = true)
+    }
+
+    fun extendGuideRest(seconds: Int = 15) {
+        if (_guideRun.value?.resting == true) restDeadline += seconds * 1000L
+    }
+
+    fun endGuideRun() {
+        restJob?.cancel()
+        holdJob?.cancel()
+        // Leaving mid-rest counts as cutting it short.
+        endRest(skipped = true, advance = false)
+        _guideRun.value = null
+    }
+
+    /** The guide the app was designed around: squat, clean and press, rows — 3 rounds. */
+    fun createDefaultGuide() {
+        fun exercise(name: String, reps: String, rest: Int) = EditorExercise(nextBlockKey(), name, reps, rest)
+        persistGuide(
+            KettlebellGuide(title = "Kettlebell: cuerpo completo", rounds = 3),
+            listOf(
+                exercise("Sentadilla", "8-12 reps", 60),
+                exercise("Cargada y press", "6-12 reps", 60),
+                exercise("Remo con kettlebell", "10-15 reps", 90)
+            )
+        )
     }
 
     // Workout Logic

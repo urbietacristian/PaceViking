@@ -122,6 +122,11 @@ fun MainNavigation(viewModel: WorkoutViewModel) {
     val workoutStatus by viewModel.workoutStatus.collectAsStateWithLifecycle()
     val editorState by viewModel.editorState
     val userMessage by viewModel.userMessage
+    val guideRun by viewModel.guideRun
+    val guideEditor by viewModel.guideEditor
+    val viewingGuideId by viewModel.viewingGuideId
+    val mainTab by viewModel.mainTab
+    val viewingExercise by viewModel.viewingExercise
 
     // The workout notification needs POST_NOTIFICATIONS on API 33+; the
     // foreground service runs either way, so the workout starts regardless.
@@ -134,7 +139,16 @@ fun MainNavigation(viewModel: WorkoutViewModel) {
     // configuration changes (rotation) along with the ViewModel itself.
     when {
         workoutStatus == WorkoutStatus.READY || workoutStatus == WorkoutStatus.RUNNING -> WorkoutScreen(viewModel)
+        guideRun != null -> GuideRunScreen(viewModel)
+        guideEditor != null -> GuideEditorScreen(viewModel)
+        viewingExercise != null -> ExerciseProgressScreen(viewModel, viewingExercise!!)
+        viewingGuideId != null -> GuideViewScreen(viewModel, viewingGuideId!!)
         editorState != null -> SessionEditorScreen(viewModel)
+        // Home: two tabs of the same rank, each its own list.
+        mainTab == MainTab.GUIDES -> GuideListScreen(
+            viewModel,
+            tabs = { MainTabRow(MainTab.GUIDES, viewModel::selectMainTab) }
+        )
         else -> SessionListScreen(
             sessions = sessions,
             userMessage = userMessage,
@@ -151,6 +165,7 @@ fun MainNavigation(viewModel: WorkoutViewModel) {
             onDeleteSession = { viewModel.deleteSession(it) },
             onReorderSessions = { viewModel.reorderSessions(it) },
             onAddSession = { viewModel.openEditorForNew() },
+            tabs = { MainTabRow(MainTab.TREADMILL, viewModel::selectMainTab) },
             onCreateDefaultSession = { viewModel.createDefaultSession() }
         )
     }
@@ -180,6 +195,7 @@ fun SessionListScreen(
     onDeleteSession: (WorkoutSession) -> Unit,
     onReorderSessions: (List<Long>) -> Unit,
     onAddSession: () -> Unit,
+    tabs: @Composable () -> Unit,
     onCreateDefaultSession: () -> Unit
 ) {
     var editMode by rememberSaveable { mutableStateOf(false) }
@@ -220,18 +236,23 @@ fun SessionListScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                // The normal-mode title doubles as the marker the baseline
-                // profile generator waits for; leave it alone.
-                title = { Text(if (editMode) "Editar sesiones" else "PaceViking - Sesiones") },
-                actions = {
-                    if (editMode) {
-                        TextButton(onClick = { editMode = false }) {
-                            Text("LISTO", fontWeight = FontWeight.Bold)
+            Column {
+                TopAppBar(
+                    // The normal-mode title doubles as the marker the baseline
+                    // profile generator waits for; leave it alone.
+                    title = { Text(if (editMode) "Editar sesiones" else HOME_TITLE) },
+                    actions = {
+                        if (editMode) {
+                            TextButton(onClick = { editMode = false }) {
+                                Text("LISTO", fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
-                }
-            )
+                )
+                // Edit mode belongs to this list; switching tabs in the middle of
+                // it would leave it half done, so the tabs step aside until LISTO.
+                if (!editMode) tabs()
+            }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
@@ -426,6 +447,27 @@ private fun SessionCard(
 }
 
 private const val SESSION_LIST_HINT = "session-list-hint"
+
+/** The home screen's title, on both tabs; the baseline profile generator waits for it. */
+const val HOME_TITLE = "PaceViking"
+
+/** Cinta | Rutinas: the home screen's two lists, side by side at the same level. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainTabRow(selected: MainTab, onSelect: (MainTab) -> Unit) {
+    PrimaryTabRow(selectedTabIndex = selected.ordinal) {
+        MainTab.entries.forEach { tab ->
+            Tab(
+                selected = tab == selected,
+                onClick = { onSelect(tab) },
+                // Tab's defaults paint both states alike; the selected one has to win.
+                selectedContentColor = MaterialTheme.colorScheme.primary,
+                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = { Text(tab.label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) }
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -1837,3 +1879,4 @@ private fun Modifier.flashInvert(
             drawRect(color = ink, alpha = boost, blendMode = BlendMode.SrcAtop)
         }
     }
+
